@@ -57,3 +57,42 @@ ADR-0005, rather than a null foreign key or a silently-accepted bad date.
   joining `dim_date`, are deferred to step 5 (star schema implementation),
   where they will be walked through hands-on with real `CREATE TABLE`
   statements and sample data rather than reasoned about in the abstract.
+## Update (2026-12-06): concrete mechanics, as built
+
+The abstract design above was made concrete in Step 5 and captured as
+`sql/006_create_dim_date.sql`:
+
+- **Range**: computed relative to `current_date` at build time — 10 years
+  back through 5 years forward — rather than a fixed, hardcoded range of
+  calendar years. A hardcoded ceiling would eventually misclassify
+  genuinely valid future dates as invalid once real time passed it (the
+  same failure shape as the `SCOPE_CREATED_DATE_END` mistake caught
+  during the incremental loader's build). The known trade-off: this
+  table is not self-extending — it needs periodic manual re-extension as
+  time moves forward. Automating that (an idempotent, re-runnable
+  population script plus a scheduled Airflow task) is deferred to step 7.
+- **Columns**: `date_key` (PK), `full_date`, `year`, `quarter`, `month`,
+  `month_name`, `day`, `week_day`, `is_weekend`. A `day_name` column
+  (duplicating `week_day`'s information) was built, then dropped as
+  redundant.
+- **Placeholder row**: `date_key = -1`, with every other column
+  (`full_date` included) left `NULL`. `-1` was chosen deliberately over a
+  date-shaped sentinel (e.g. `19000101`) because it can never be mistaken
+  for a real date at a glance — the same philosophy as ADR-0005's
+  placeholder rows. A named constraint,
+  `placeholder_date_consistency CHECK ((date_key = -1) = (full_date IS NULL))`,
+  enforces that only this row may have a null date.
+- **Lookup mechanism**: building the fact table will `LEFT JOIN` each
+  staging business date (`created_date`, `closed_date`,
+  `resolution_action_updated_date`) to `dim_date.full_date`, then
+  `COALESCE(dim_date.date_key, -1)` for the foreign key. No separate
+  "is this date valid" check is needed — the absence of a join match
+  *is* the detection.
+- **No redundant raw-date column on the fact table**: for a normal row,
+  the FK join back to `dim_date.full_date` already reconstructs the
+  exact original value. For a placeholder row, the original raw value
+  isn't lost either — it's permanently recoverable from `staging`
+  (append-only, per ADR-0007) via `unique_key`.
+- **Verified**: 5,479 real calendar dates generated via `generate_series`,
+  plus the 1 placeholder row — 5,480 total rows confirmed via
+  `SELECT COUNT(*)`.
