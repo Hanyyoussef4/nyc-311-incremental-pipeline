@@ -31,7 +31,7 @@ flowchart LR
     subgraph STG[Storage]
         C[("PostgreSQL staging<br/>append-only &middot; versioned")]
         D["Transform + UPSERT"]
-        E[("marts: star schema<br/>fact + dims")]
+        E[("mart: star schema<br/>fact + dims")]
     end
 
     subgraph ORC[Orchestration]
@@ -71,9 +71,9 @@ flowchart LR
     style CTL fill:#0f172a,stroke:#5b21b6,stroke-width:1px,color:#d8b4fe
 ```
 
-**Flow:** Socrata SoQL API → raw JSONL landing → PostgreSQL `staging` (append-only) → transform/UPSERT → `marts` star schema → Airflow orchestration. A `control` schema runs alongside every stage, tracking watermarks, logging every run, and recording every manual correction.
+**Flow:** Socrata SoQL API → raw JSONL landing → PostgreSQL `staging` (append-only) → transform/UPSERT → `mart` star schema → Airflow orchestration. A `control` schema runs alongside every stage, tracking watermarks, logging every run, and recording every manual correction.
 
-**Legend:** blue = extraction &middot; teal = raw landing &middot; green = storage (staging + marts) &middot; amber = orchestration &middot; purple = control plane (audit, watermark, correction log) — wired to every storage stage it governs.
+**Legend:** blue = extraction &middot; teal = raw landing &middot; green = storage (staging + mart) &middot; amber = orchestration &middot; purple = control plane (audit, watermark, correction log) — wired to every storage stage it governs.
 
 ## Project at a glance
 
@@ -105,7 +105,7 @@ Append-only landing table: 48 source fields + `raw_payload JSONB` (full original
 - `pipeline_state` — single current watermark pointer per pipeline; the loader's "where did we leave off."
 - `data_maintenance_log` — append-only log of manual corrections, independently reconciled against `pipeline_runs` and the live row count.
 
-**Marts layer** (in progress) — `marts` schema, star schema: `fact_service_requests` at one row per `unique_key`, with `dim_agency`, `dim_complaint_type`, `dim_location`, and a role-playing `dim_date`. Design decisions for each are recorded as ADRs below.
+**Marts layer** (in progress) — `mart` schema, star schema: `fact_service_requests` at one row per `unique_key`, with `dim_agency`, `dim_complaint_type`, `dim_location`, and a role-playing `dim_date`. `dim_date` is built and populated (5,480 rows — a rolling range from 10 years back to 5 years forward, plus an explicit `-1` placeholder for invalid/out-of-range dates); the remaining dimensions and the fact table are still in design/build. Design decisions for each are recorded as ADRs below.
 
 ## Tech stack
 
@@ -147,12 +147,14 @@ project3_NYC311/
 │   └── check_last_line.py               # resume-safety check for long-running extractions
 ├── sql/
 │   ├── 001_create_staging_table.sql
-│   └── 002_add_watermark_column.sql
+│   ├── 002_add_watermark_column.sql
+│   ├── 003_create_control_schema.sql
+│   ├── 004_fix_staging_pk_and_add_maintenance_log.sql
+│   ├── 005_rebuild_current_state_index.sql
+│   └── 006_create_dim_date.sql
 ├── requirements.txt
 └── README.md
 ```
-
-*Note: the `control` schema (`pipeline_runs`, `pipeline_state`, `data_maintenance_log`) currently exists in the live database; the matching version-controlled migration files are the next commit.*
 
 ## Getting started
 
@@ -166,9 +168,13 @@ pip install -r requirements.txt
 # 2. Configure the database connection
 # create a .env file with: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
 
-# 3. Create the schema (staging layer; control-schema migration files are in progress — see note above)
+# 3. Create the schema (staging, control, and marts layers)
 psql -d nyc311 -f sql/001_create_staging_table.sql
 psql -d nyc311 -f sql/002_add_watermark_column.sql
+psql -d nyc311 -f sql/003_create_control_schema.sql
+psql -d nyc311 -f sql/004_fix_staging_pk_and_add_maintenance_log.sql
+psql -d nyc311 -f sql/005_rebuild_current_state_index.sql
+psql -d nyc311 -f sql/006_create_dim_date.sql
 
 # 4. Run the one-time historical backfill
 python scripts/backfill_extract.py
@@ -186,7 +192,7 @@ python scripts/incremental_extract_load.py
 - [x] Initial backfill (watermark gap found and corrected)
 - [x] Postgres staging (primary key corrected to the true version key)
 - [x] Incremental load logic — watermark-bound, scope-bound, idempotent, fully audited
-- [ ] Transform + UPSERT into star schema (`marts`)
+- [ ] Transform + UPSERT into star schema (`mart`)
 - [ ] Data quality checks
 - [ ] Airflow DAG
 - [ ] Failure testing (kill mid-run, re-run on top of a failure)
